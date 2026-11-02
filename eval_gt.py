@@ -3291,6 +3291,39 @@ def cmd_gallery(store, args):
 #  6. FINALIZE
 # ══════════════════════════════════════════════════════════════════════════════
 
+_SAM = {}
+_SAM_LOCK = threading.Lock()
+
+
+def sam_view_mask(view_bgr, info, face_px, ref_mask):
+    """
+    Person mask of a view by SAM, prompted with the prep clicks, the label's
+    face point (the head may have moved) and the box of the source mask;
+    of SAM's proposals, the one closest to the source mask (IoU) is kept.
+    Loads SAM on first use.
+    """
+    with _SAM_LOCK:
+        if "p" not in _SAM:
+            from model_utils import load_sam_predictor
+            _SAM["p"] = load_sam_predictor()
+        p = _SAM["p"]
+        p.set_image(cv2.cvtColor(view_bgr, cv2.COLOR_BGR2RGB))
+        x, y, w, h = cv2.boundingRect(ref_mask)
+        H, W = ref_mask.shape
+        m = int(0.05 * max(w, h))
+        box = np.array([max(0, x - m), max(0, y - m), min(W - 1, x + w + m), min(H - 1, y + h + m)], float)
+        props = []
+        for pts, labels in (([list(q) for q in info["sam_points"]] + [list(face_px)],
+                             list(info["sam_labels"]) + [1]),
+                            ([list(face_px)], [1])):
+            masks, _, _ = p.predict(point_coords=np.array(pts, float), point_labels=np.array(labels),
+                                    box=box, multimask_output=True)
+            props += list(masks)
+    ref = ref_mask > 0
+    iou = [(mk & ref).sum() / max(1, (mk | ref).sum()) for mk in props]
+    return props[int(np.argmax(iou))].astype(np.uint8) * 255
+
+
 def view_person_mask(image, raw, sam_mask):
     """
     Person mask (0/255) of a generated view, for export. Starts from the
@@ -3374,8 +3407,14 @@ def cmd_finalize(store, args):
             tgt, repair = gt_image(d)
             raw = cv2.imread(str(d / "05_gemini_raw.png"))
             (out / "views" / f"{vid}.png").write_bytes(tgt.read_bytes())
-            cv2.imwrite(str(out / "masks" / f"{vid}.png"), view_person_mask(image, raw, sam_mask))
             lab = label_of(m)
+            vmask = view_person_mask(image, raw, sam_mask)
+            if cv2.countNonZero(vmask) > 2.5 * max(1, cv2.countNonZero(sam_mask)):
+                # Gemini returned a full background (not black), so the edit's
+                # silhouette is the whole frame: segment the final view instead.
+                vmask = sam_view_mask(cv2.imread(str(tgt)), info, lab["face_px"], sam_mask)
+                print(f"  {name}/{vid}: mask from SAM on the final view (edit had no black background)")
+            cv2.imwrite(str(out / "masks" / f"{vid}.png"), vmask)
             views.append({
                 "view_id": vid, "kind": "generated", "repair": repair,
                 "fix": (load_issues(store).get(cand_key(m), {}).get("tags")
