@@ -3694,26 +3694,26 @@ def cmd_export_hf(store, args):
           f"{size:.0f} MB -> {out}")
 
 
-BATCH_README = """# Unlabelled batch: round __ROUND__
+BATCH_README = """# Batch: round __ROUND__
 
-Generated views for **review and gaze labelling**; not part of the evaluation set yet.
-Nothing here has been reviewed by a person.
+Generated views for **gaze labelling**; not part of the evaluation set yet.
+__STATE__
 
 ```
 <scene>/orig.png, orig_mask.png        the source photo and its person mask
-<scene>/<cand_id>/image.png            edited photo, gap filled by OpenCV inpaint (screening quality)
+<scene>/<cand_id>/image.png            the edited photo (__IMAGE__)
 <scene>/<cand_id>/edit_raw.png         Gemini's raw output (person on black)
 <scene>/<cand_id>/mask.png             person mask of this view (0/255)
-<scene>/<cand_id>/gap_mask.png         pixels the old pose left uncovered (filled by inpaint)
-<scene>/<cand_id>/meta.json            requested target (pixel + depth) and gaze, prompt
+<scene>/<cand_id>/gap_mask.png         pixels the old pose left uncovered
+<scene>/<cand_id>/meta.json            requested target, prompt, and the current label
 index.csv                              one row per view
 ```
 
-`requested_*` is the direction Gemini was **asked** for, not a label: in v1 the
-reviewed label differed from the request by a median of 28 deg. Label every view.
+`requested_*` is the direction Gemini was **asked** for. Where a view carries a label
+with `label_source` = `temp`, that label is the requested target copied over as a
+placeholder: it is **temporary** and must be replaced by the gaze3d + manual label.
+In v1 the reviewed label differed from the request by a median of 28 deg.
 
-Accepted views should get the Gemini gap repair (`eval_gt.py repair --ids ...`) before
-they join the evaluation set; the inpaint fill here is only good enough to judge gaze.
 `mask_flag` = the view's person mask is over 2.5x the source person's. Most are fine (a
 person turned to show their back covers more of the frame than the original pose); a few
 are broken edits (Gemini replaced the person or returned a background). Check these
@@ -3723,9 +3723,11 @@ masks; re-segment with SAM if needed (`sam_view_mask` in eval_gt.py).
 
 def cmd_export_batch(store, args):
     """
-    Pack one generated round for labelling elsewhere (no review needed):
-    per view the inpainted image, Gemini's raw edit, the person mask, the gap
-    mask and the requested target. Output: <data>/batch_round<N>/ (no upload).
+    Pack one generated round for labelling elsewhere: per view the image
+    (the Gemini gap repair if done, else the screening inpaint), Gemini's raw
+    edit, the person mask, the gap mask, the requested target and the current
+    label. --accepted-only keeps the views accepted in review.
+    Output: <data>/batch_round<N>/ (no upload).
     """
     import csv
     import shutil
@@ -3735,8 +3737,11 @@ def cmd_export_batch(store, args):
         shutil.rmtree(out)
     out.mkdir(parents=True)
     rows = []
+    reviews = store.reviews()
     for d, m in store.candidates():
         if m["round"] != args.round or m["status"] != "done":
+            continue
+        if args.accepted_only and reviews.get(cand_key(m), {}).get("verdict") != "ok":
             continue
         name, cid = m["image"], m["cand_id"]
         image, sam_mask, _, _ = store.load_prep_arrays(name)
@@ -3748,7 +3753,8 @@ def cmd_export_batch(store, args):
         vd = sd / cid
         vd.mkdir()
         raw = cv2.imread(str(d / "05_gemini_raw.png"))
-        shutil.copy2(d / "07_final_inpaint.png", vd / "image.png")
+        img_path, repair = gt_image(d)
+        shutil.copy2(img_path, vd / "image.png")
         shutil.copy2(d / "05_gemini_raw.png", vd / "edit_raw.png")
         shutil.copy2(d / "06b_gap_mask.png", vd / "gap_mask.png")
         vmask = view_person_mask(image, raw, sam_mask)
@@ -3757,19 +3763,33 @@ def cmd_export_batch(store, args):
         keep = {k: m[k] for k in ("image", "cand_id", "round", "category", "requested_yaw_deg",
                                   "requested_pitch_deg", "target_px", "target_depth", "face_px",
                                   "face_depth", "gaze", "relation", "prompt")}
-        (vd / "meta.json").write_text(json.dumps({**keep, "mask_flag": flag,
-                                                  "note": "requested target, not a label"},
+        lab = m.get("label")
+        (vd / "meta.json").write_text(json.dumps({**keep, "mask_flag": flag, "repair": repair,
+                                                  "merge": repair_info(d).get("merge"),
+                                                  "label": lab,
+                                                  "note": "requested_* = the target Gemini was asked for"},
                                                  indent=2, ensure_ascii=False), encoding="utf-8")
         rows.append({"scene": name, "cand_id": cid, "category": m["category"],
                      "requested_yaw_deg": m["gaze"]["yaw_deg"], "requested_pitch_deg": m["gaze"]["pitch_deg"],
                      "gap_pct": round(cv2.countNonZero(cv2.imread(str(d / "06b_gap_mask.png"), 0))
                                       / sam_mask.size * 100, 3),
-                     "mask_flag": int(flag), "image": f"{name}/{cid}/image.png"})
+                     "mask_flag": int(flag), "repair": repair,
+                     "label_source": (lab or {}).get("source", ""),
+                     "label_yaw_deg": (lab or {}).get("gaze", {}).get("yaw_deg", ""),
+                     "label_pitch_deg": (lab or {}).get("gaze", {}).get("pitch_deg", ""),
+                     "image": f"{name}/{cid}/image.png"})
     with open(out / "index.csv", "w", newline="", encoding="utf-8") as fh:
         wr = csv.DictWriter(fh, fieldnames=list(rows[0]))
         wr.writeheader()
         wr.writerows(rows)
-    (out / "README.md").write_text(BATCH_README.replace("__ROUND__", str(args.round)), encoding="utf-8")
+    state = ("Every view here was **accepted in review**; gap repaired with Gemini (feather merge or "
+             "Gemini's whole image, chosen per view)." if args.accepted_only else
+             "Nothing here has been reviewed by a person.")
+    imgdesc = ("gap filled by the Gemini repair" if all(r["repair"] == "gemini" for r in rows)
+               else "Gemini gap repair where done, else OpenCV inpaint (screening quality)")
+    (out / "README.md").write_text(BATCH_README.replace("__ROUND__", str(args.round))
+                                   .replace("__STATE__", state).replace("__IMAGE__", imgdesc),
+                                   encoding="utf-8")
     size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 2 ** 20
     print(f"[Export batch] round {args.round}: {len(rows)} view(s) from "
           f"{len({r['scene'] for r in rows})} scene(s), {sum(r['mask_flag'] for r in rows)} mask flag(s), "
@@ -3885,6 +3905,7 @@ def main():
     p = sub.add_parser("export-batch", help="pack a generated round for labelling elsewhere (no review)")
     p.add_argument("--round", type=int, required=True)
     p.add_argument("--out", help="output folder (default: <data>/batch_round<N>)")
+    p.add_argument("--accepted-only", action="store_true", help="only views accepted in review")
 
     p = sub.add_parser("unrepair", help="drop the Gemini repair of some samples (back to inpaint)")
     p.add_argument("ids", nargs="+", metavar="ID")
