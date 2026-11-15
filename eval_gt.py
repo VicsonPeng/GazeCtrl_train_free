@@ -3714,8 +3714,10 @@ reviewed label differed from the request by a median of 28 deg. Label every view
 
 Accepted views should get the Gemini gap repair (`eval_gt.py repair --ids ...`) before
 they join the evaluation set; the inpaint fill here is only good enough to judge gaze.
-Views with `mask_flag` set have a person mask over 2.5x the source person and need a
-manual mask check.
+`mask_flag` = the view's person mask is over 2.5x the source person's. Most are fine (a
+person turned to show their back covers more of the frame than the original pose); a few
+are broken edits (Gemini replaced the person or returned a background). Check these
+masks; re-segment with SAM if needed (`sam_view_mask` in eval_gt.py).
 """
 
 
