@@ -3694,6 +3694,86 @@ def cmd_export_hf(store, args):
           f"{size:.0f} MB -> {out}")
 
 
+BATCH_README = """# Unlabelled batch: round __ROUND__
+
+Generated views for **review and gaze labelling**; not part of the evaluation set yet.
+Nothing here has been reviewed by a person.
+
+```
+<scene>/orig.png, orig_mask.png        the source photo and its person mask
+<scene>/<cand_id>/image.png            edited photo, gap filled by OpenCV inpaint (screening quality)
+<scene>/<cand_id>/edit_raw.png         Gemini's raw output (person on black)
+<scene>/<cand_id>/mask.png             person mask of this view (0/255)
+<scene>/<cand_id>/gap_mask.png         pixels the old pose left uncovered (filled by inpaint)
+<scene>/<cand_id>/meta.json            requested target (pixel + depth) and gaze, prompt
+index.csv                              one row per view
+```
+
+`requested_*` is the direction Gemini was **asked** for, not a label: in v1 the
+reviewed label differed from the request by a median of 28 deg. Label every view.
+
+Accepted views should get the Gemini gap repair (`eval_gt.py repair --ids ...`) before
+they join the evaluation set; the inpaint fill here is only good enough to judge gaze.
+Views with `mask_flag` set have a person mask over 2.5x the source person and need a
+manual mask check.
+"""
+
+
+def cmd_export_batch(store, args):
+    """
+    Pack one generated round for labelling elsewhere (no review needed):
+    per view the inpainted image, Gemini's raw edit, the person mask, the gap
+    mask and the requested target. Output: <data>/batch_round<N>/ (no upload).
+    """
+    import csv
+    import shutil
+
+    out = Path(args.out) if args.out else store.root / f"batch_round{args.round}"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    rows = []
+    for d, m in store.candidates():
+        if m["round"] != args.round or m["status"] != "done":
+            continue
+        name, cid = m["image"], m["cand_id"]
+        image, sam_mask, _, _ = store.load_prep_arrays(name)
+        sd = out / name
+        if not (sd / "orig.png").exists():
+            sd.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(sd / "orig.png"), image)
+            cv2.imwrite(str(sd / "orig_mask.png"), sam_mask)
+        vd = sd / cid
+        vd.mkdir()
+        raw = cv2.imread(str(d / "05_gemini_raw.png"))
+        shutil.copy2(d / "07_final_inpaint.png", vd / "image.png")
+        shutil.copy2(d / "05_gemini_raw.png", vd / "edit_raw.png")
+        shutil.copy2(d / "06b_gap_mask.png", vd / "gap_mask.png")
+        vmask = view_person_mask(image, raw, sam_mask)
+        flag = cv2.countNonZero(vmask) > 2.5 * max(1, cv2.countNonZero(sam_mask))
+        cv2.imwrite(str(vd / "mask.png"), vmask)
+        keep = {k: m[k] for k in ("image", "cand_id", "round", "category", "requested_yaw_deg",
+                                  "requested_pitch_deg", "target_px", "target_depth", "face_px",
+                                  "face_depth", "gaze", "relation", "prompt")}
+        (vd / "meta.json").write_text(json.dumps({**keep, "mask_flag": flag,
+                                                  "note": "requested target, not a label"},
+                                                 indent=2, ensure_ascii=False), encoding="utf-8")
+        rows.append({"scene": name, "cand_id": cid, "category": m["category"],
+                     "requested_yaw_deg": m["gaze"]["yaw_deg"], "requested_pitch_deg": m["gaze"]["pitch_deg"],
+                     "gap_pct": round(cv2.countNonZero(cv2.imread(str(d / "06b_gap_mask.png"), 0))
+                                      / sam_mask.size * 100, 3),
+                     "mask_flag": int(flag), "image": f"{name}/{cid}/image.png"})
+    with open(out / "index.csv", "w", newline="", encoding="utf-8") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        wr.writeheader()
+        wr.writerows(rows)
+    (out / "README.md").write_text(BATCH_README.replace("__ROUND__", str(args.round)), encoding="utf-8")
+    size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 2 ** 20
+    print(f"[Export batch] round {args.round}: {len(rows)} view(s) from "
+          f"{len({r['scene'] for r in rows})} scene(s), {sum(r['mask_flag'] for r in rows)} mask flag(s), "
+          f"{size:.0f} MB -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Eval-set GT generator (training-free pipeline)")
     ap.add_argument("--data", default=str(PROJECT_ROOT / "eval_dataset"),
@@ -3800,6 +3880,10 @@ def main():
     p.add_argument("--name", default="GazeCtrl-Eval", help="dataset name in the card")
     p.add_argument("--repo", help="HF repo id for the loading example, e.g. user/GazeCtrl-Eval")
 
+    p = sub.add_parser("export-batch", help="pack a generated round for labelling elsewhere (no review)")
+    p.add_argument("--round", type=int, required=True)
+    p.add_argument("--out", help="output folder (default: <data>/batch_round<N>)")
+
     p = sub.add_parser("unrepair", help="drop the Gemini repair of some samples (back to inpaint)")
     p.add_argument("ids", nargs="+", metavar="ID")
 
@@ -3815,7 +3899,7 @@ def main():
      "stats": cmd_stats, "gallery": cmd_gallery, "label-source": cmd_label_source,
      "repair-select": cmd_repair_select, "repair": cmd_repair, "remerge": cmd_remerge,
      "repair-view": cmd_repair_view, "merge-select": cmd_merge_select, "unrepair": cmd_unrepair,
-     "face-check": cmd_face_check, "export-hf": cmd_export_hf, "face-fix": cmd_face_fix,
+     "face-check": cmd_face_check, "export-hf": cmd_export_hf, "export-batch": cmd_export_batch, "face-fix": cmd_face_fix,
      "issue-tag": cmd_issue_tag, "fix": cmd_fix, "fix-view": cmd_fix_view, "unfix": cmd_unfix,
      "finalize": cmd_finalize}[args.cmd](store, args)
 

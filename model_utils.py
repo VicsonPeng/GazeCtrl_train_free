@@ -13,7 +13,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 # ─────────────── Project paths ───────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -51,6 +50,7 @@ def ensure_sam_checkpoint() -> Path:
 def load_sam_predictor():
     """Load a SAM (ViT-H) predictor for interactive point-prompted masking."""
     from segment_anything import sam_model_registry, SamPredictor
+    import torch  # lazy: Gemini/compositing steps work without torch
     ckpt = ensure_sam_checkpoint()
     print("[SAM] Loading model ...")
     sam = sam_model_registry["vit_h"](checkpoint=str(ckpt))
@@ -80,6 +80,7 @@ def get_depth_anything():
         sys.path.insert(0, da_path)
 
     from depth_anything_v2.dpt import DepthAnythingV2
+    import torch  # lazy: Gemini/compositing steps work without torch
     from huggingface_hub import hf_hub_download
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -122,6 +123,7 @@ def get_l2cs_pipeline():
         return _l2cs_pipeline
 
     from l2cs import Pipeline
+    import torch  # lazy: Gemini/compositing steps work without torch
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[L2CS] Loading model (device={device}) ...")
