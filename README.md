@@ -339,6 +339,9 @@ python eval_gt.py finalize
 python eval_gt.py export-hf --repo user/GazeCtrl-Eval   # upload-ready HF folder + dataset card -> ../eval_dataset/release
 ```
 
+To extend the set with an LLM agent (e.g. filling empty gaze bins), give it
+[docs/AGENT_GUIDE_eval_dataset.md](docs/AGENT_GUIDE_eval_dataset.md).
+
 The released set is [baki0115/GazeCtrl-Eval](https://huggingface.co/datasets/baki0115/GazeCtrl-Eval)
 (50 scenes, 360 views, 2414 pairs); loader and evaluation script:
 [GazeCtrl-Eval](https://github.com/VicsonPeng/GazeCtrl-Eval).
