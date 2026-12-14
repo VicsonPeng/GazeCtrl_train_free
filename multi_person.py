@@ -311,6 +311,46 @@ def cmd_run(store, args):
     print(f"[Multi run] done {ok}, failed {fail}. Re-run to retry failures.")
 
 
+def cmd_verdict(store, args):
+    """Store the human review ({"ok": [...], "bad": [...]}, keys "<scene>__<job>")."""
+    v = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    want = {k: "ok" for k in v.get("ok", [])} | {k: "bad" for k in v.get("bad", [])}
+    n = 0
+    for d, j, _ in jobs(store):
+        key = f"{j['scene']}__{d.name}"
+        if key in want:
+            j["review"] = want.pop(key)
+            (d / "job.json").write_text(json.dumps(j, indent=2, ensure_ascii=False), encoding="utf-8")
+            n += 1
+    print(f"[Multi verdict] set on {n} job(s); unknown keys: {sorted(want) or 'none'}")
+
+
+def cmd_g3d_pack(store, args):
+    """Copy reviewed-OK results (+ their single-person view) for gaze3d on the GPU server."""
+    out = Path(args.out)
+    (out / "images").mkdir(parents=True, exist_ok=True)
+    people = {}
+    for d, j, _ in jobs(store, status={"done"}):
+        if j.get("review") != "ok":
+            continue
+        key = f"{j['scene']}__{d.name}"
+        after = cv2.imread(str(d / "final.png"))
+        before = cv2.imread(j["base_file"])
+        assert after.shape == before.shape, key
+        cv2.imwrite(str(out / "images" / f"{key}__after.png"), after)
+        cv2.imwrite(str(out / "images" / f"{key}__before.png"), before)
+        g = j["gaze"]
+        people[key] = {"size": [after.shape[1], after.shape[0]],
+                       "ref_face_px": j["reference_face_px"],
+                       "ref_label": [g["dx"], g["dy"], g["dz"]],
+                       "edit": {pid: {"face_px": j["labels"][pid]["face_px"]} for pid in j["edit"]}}
+    (out / "people.json").write_text(json.dumps(people, indent=1), encoding="utf-8")
+    src = Path(__file__).with_name("gaze3d_multi_filter.py")
+    (out / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"[Multi g3d-pack] {len(people)} job(s), "
+          f"{sum(len(p['edit']) for p in people.values())} edited person(s) -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Multi-person gaze edits for the eval set")
     ap.add_argument("--data", default=str(E.PROJECT_ROOT / "eval_dataset"))
@@ -328,9 +368,14 @@ def main():
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--yes", action="store_true")
     p.add_argument("--model", help="Gemini image model id (default: model_utils.GEMINI_MODEL)")
+    p = sub.add_parser("verdict")
+    p.add_argument("--file", required=True, help='JSON {"ok": [keys], "bad": [keys]}')
+    p = sub.add_parser("g3d-pack")
+    p.add_argument("--out", required=True)
     args = ap.parse_args()
     store = E.Store(Path(args.data))
-    {"prep-people": cmd_prep_people, "plan": cmd_plan, "run": cmd_run}[args.cmd](store, args)
+    {"prep-people": cmd_prep_people, "plan": cmd_plan, "run": cmd_run,
+     "verdict": cmd_verdict, "g3d-pack": cmd_g3d_pack}[args.cmd](store, args)
 
 
 if __name__ == "__main__":
