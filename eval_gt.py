@@ -2046,7 +2046,7 @@ def mark_region(image, region):
     return out
 
 
-def gemini_fix(images_bgr, prompt, max_retries=3):
+def gemini_fix(images_bgr, prompt, max_retries=3, model=None):
     """Gemini edit with one or more input images; response resized to the first image."""
     from google import genai
     from google.genai import types
@@ -2066,7 +2066,7 @@ def gemini_fix(images_bgr, prompt, max_retries=3):
     for attempt in range(1, max_retries + 1):
         try:
             for chunk in client.models.generate_content_stream(
-                    model=dp.GEMINI_MODEL, contents=[types.Content(role="user", parts=parts)],
+                    model=model or dp.GEMINI_MODEL, contents=[types.Content(role="user", parts=parts)],
                     config=cfg):
                 for part in chunk.parts or []:
                     if part.inline_data and part.inline_data.data:
