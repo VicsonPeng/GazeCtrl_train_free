@@ -9,11 +9,15 @@ stdlib + numpy + pandas; gaze3d itself is called through its own demo.py.
     python gaze3d_multi_filter.py run   --pkg g3d_multi --gaze3d ~/gaze3d --device cuda
     # 2) match heads to persons, compute angles, write g3d_multi/result.json
     python gaze3d_multi_filter.py score --pkg g3d_multi --thresh 20
+    # 3) ON HOLD: undo the edit on persons that failed, write final/<key>.png + final/index.json
+    python gaze3d_multi_filter.py apply --pkg g3d_multi [--override override.json]
 
 Package layout (made by multi_person.py g3d-pack):
     people.json                 one entry per job (see g3d-pack)
     images/<key>__after.png     multi-person result
     images/<key>__before.png    single-person view it was made from
+    regions/<key>__<pid>.png    pixels the edit of <pid> was allowed to change
+                                (regions of one job never overlap)
 
 gaze3d output is a unit vector in the Gaze360 head frame (x left, y up, z from
 camera to head). It is turned into camera coordinates with a pinhole guess
@@ -183,6 +187,45 @@ def cmd_score(a):
     print(f"{n_ok}/{n_all} edited persons within {a.thresh} deg of the reference label -> {out}")
 
 
+def cmd_apply(a):
+    """Keep passing persons; paste the before-pixels back over every failed one.
+
+    ON HOLD: the pasted region may leave a visible seam; not for release data yet.
+    """
+    print("WARNING: apply is on hold (paste-back may leave artifacts); output is for inspection only.")
+    from PIL import Image
+    people = json.load(open(os.path.join(a.pkg, "people.json")))
+    res = json.load(open(os.path.join(a.pkg, "result.json")))["jobs"]
+    ovr = json.load(open(a.override)) if a.override else {}
+    out_dir = os.path.join(a.pkg, "final")
+    os.makedirs(out_dir, exist_ok=True)
+    index, undecided = {}, []
+    for key, job in people.items():
+        verdict = {}
+        for pid in job["edit"]:
+            v = ovr.get(key, {}).get(pid, res.get(key, {}).get("persons", {}).get(pid, {}).get("pass"))
+            if v is None:
+                undecided.append(f"{key}:{pid}")
+            verdict[pid] = bool(v)
+        kept = [p for p, v in verdict.items() if v]
+        if not kept:
+            continue
+        after = np.array(Image.open(os.path.join(a.pkg, "images", f"{key}__after.png")).convert("RGB"))
+        before = np.array(Image.open(os.path.join(a.pkg, "images", f"{key}__before.png")).convert("RGB"))
+        out = after.copy()
+        for pid, ok in verdict.items():
+            if not ok:
+                reg = np.array(Image.open(os.path.join(a.pkg, "regions", f"{key}__{pid}.png")).convert("L")) > 0
+                out[reg] = before[reg]
+        Image.fromarray(out).save(os.path.join(out_dir, f"{key}.png"))
+        index[key] = {"edited": kept, "dropped": [p for p, v in verdict.items() if not v],
+                      "target_gaze": job["ref_label"], "face_px": {p: job["edit"][p]["face_px"] for p in kept}}
+    json.dump(index, open(os.path.join(out_dir, "index.json"), "w"), indent=1)
+    print(f"{len(index)} job(s) kept, {sum(len(v['edited']) for v in index.values())} edited person(s) -> {out_dir}")
+    if undecided:
+        print(f"{len(undecided)} person(s) with no gaze3d match were DROPPED; decide them in --override: {undecided}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -196,8 +239,11 @@ def main():
     s.add_argument("--pkg", required=True)
     s.add_argument("--thresh", type=float, default=20.0)
     s.add_argument("--focal", type=float, default=None, help="focal in px for the perspective correction (default: none, plain axis flip)")
+    p = sp.add_parser("apply")
+    p.add_argument("--pkg", required=True)
+    p.add_argument("--override", help='JSON {"<key>": {"<pid>": true|false}} to overrule pass')
     a = ap.parse_args()
-    {"run": cmd_run, "score": cmd_score}[a.cmd](a)
+    {"run": cmd_run, "score": cmd_score, "apply": cmd_apply}[a.cmd](a)
 
 
 if __name__ == "__main__":

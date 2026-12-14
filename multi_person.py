@@ -339,11 +339,23 @@ def cmd_g3d_pack(store, args):
         assert after.shape == before.shape, key
         cv2.imwrite(str(out / "images" / f"{key}__after.png"), after)
         cv2.imwrite(str(out / "images" / f"{key}__before.png"), before)
+        (out / "regions").mkdir(exist_ok=True)
+        (out / "person_masks" / j["scene"]).mkdir(parents=True, exist_ok=True)
+        for k, pid in enumerate(j["edit"], 1):
+            reg = cv2.imread(str(d / f"step{k}_{pid}_region.png"), cv2.IMREAD_GRAYSCALE)
+            cv2.imwrite(str(out / "regions" / f"{key}__{pid}.png"), (reg > 0).astype(np.uint8) * 255)
+            pm = store.prep / j["scene"] / "persons" / f"{pid}_mask.png"
+            cv2.imwrite(str(out / "person_masks" / j["scene"] / f"{pid}.png"), cv2.imread(str(pm)))
         g = j["gaze"]
-        people[key] = {"size": [after.shape[1], after.shape[0]],
+        people[key] = {"scene": j["scene"], "category": j.get("category"),
+                       "base_view": j["base_view"], "size": [after.shape[1], after.shape[0]],
                        "ref_face_px": j["reference_face_px"],
                        "ref_label": [g["dx"], g["dy"], g["dz"]],
-                       "edit": {pid: {"face_px": j["labels"][pid]["face_px"]} for pid in j["edit"]}}
+                       "ref_yaw_pitch_deg": [g["yaw_deg"], g["pitch_deg"]],
+                       "others_in_scene": j["others"],
+                       "edit": {pid: {"face_px": j["labels"][pid]["face_px"],
+                                      "label_source": "temp"} for pid in j["edit"]},
+                       "model": j.get("model")}
     (out / "people.json").write_text(json.dumps(people, indent=1), encoding="utf-8")
     src = Path(__file__).with_name("gaze3d_multi_filter.py")
     (out / src.name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
