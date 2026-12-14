@@ -8,9 +8,11 @@ once can be tested.
     python multi_person.py plan --release DIR     # one job per base view + person subset
     python multi_person.py run --workers 3        # Gemini, one person at a time
 
-No red-dot target: Gemini gets the photo, the person to edit cut out, and the
-reference person A cut out, and is asked to make the first look the same way
-as A. Each response is blended back inside that person's area only; A and
+No red-dot target: Gemini gets a guide image (A shaded green, the person to
+edit shaded blue) and the clean photo, and is asked to make the blue person
+look the same way as the green one, on the clean photo (a response that keeps
+the guide colours is retried once). Each response is blended back inside that
+person's area only; A and
 the people already edited are protected. Labels of the edited people are A's
 gaze vector, marked "temp" (to be relabelled).
 
@@ -175,16 +177,44 @@ def cmd_plan(store, args):
 
 
 PROMPT = (
-    "You are given three images. Image 1 is a photograph. Image 2 shows ONE person from that "
-    "photograph cut out on a black background: this is the only person to edit. Image 3 shows "
-    "another person from the same photograph, cut out the same way: the reference person.\n"
-    "In image 1, turn the head and eyes of the person from image 2 so that they look in exactly "
-    "the same direction as the reference person ({words}); their lines of sight must be parallel "
-    "to the reference person's.\n"
-    "Keep that person's identity, face, hairstyle, clothing, body and position the same; change "
-    "only the head orientation and eye direction, and the neck or shoulders only as much as a "
-    "natural head turn needs. Do not change the reference person, anyone else, the background, "
-    "lighting, framing or colours. Return the whole photograph at the same aspect ratio.")
+    "You are given two images of the same photograph. Image 1 is a guide: the person shaded and "
+    "outlined in GREEN is the reference person, and the person shaded and outlined in BLUE is the "
+    "person to edit. Image 2 is the original photograph without any marks.\n"
+    "Edit Image 2: change the gaze of the BLUE person so that they look in the same direction as "
+    "the GREEN person - turn their head and eyes so their line of sight is parallel to the green "
+    "person's (for reference, the green person looks {words}).\n"
+    "Keep the blue person's identity, face, hairstyle, clothing, body and position; change only "
+    "the head orientation and eye direction, and the neck or shoulders only as much as a natural "
+    "head turn needs. Do not change the green person, anyone else, the background, lighting, "
+    "framing or colours. The green and blue colours and outlines exist only in the guide image: "
+    "they must NOT appear in your output. Return the whole edited Image 2 at the same aspect ratio.")
+
+GREEN, BLUE = (0, 200, 0), (255, 90, 0)                 # BGR
+
+
+def guide_image(image, ref_mask, edit_mask, alpha=0.35):
+    """The photo with the reference person shaded/outlined green and the person to edit blue."""
+    out = image.copy()
+    t = max(3, int(round(max(image.shape[:2]) / 350)))
+    for m, c in ((ref_mask, GREEN), (edit_mask, BLUE)):
+        sel = m > 0
+        out[sel] = ((1 - alpha) * out[sel] + alpha * np.array(c)).astype(np.uint8)
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, cs, -1, c, t)
+    return out
+
+
+def guide_leaked(before, after, region):
+    """True if the response kept the guide colours: inside the edit area, many more strongly
+    blue or green pixels than the input had."""
+    def strong(im):
+        b, g, r = [im[..., i].astype(int) for i in range(3)]
+        blue = (b > 120) & (b - np.maximum(g, r) > 70)
+        green = (g > 120) & (g - np.maximum(b, r) > 70)
+        return blue | green
+    sel = cv2.dilate(region, ell(15)) > 0
+    n0, n1 = strong(before)[sel].sum(), strong(after)[sel].sum()
+    return n1 - n0 > max(400, 0.03 * sel.sum())
 
 
 def cut_out(image, mask):
@@ -211,14 +241,22 @@ def run_job(store, d, model=None, tag=""):
         m = cv2.imread(str(store.prep / job["scene"] / p["mask"]), 0)
         r = max(15, int(0.5 * p["head_r"]))
         region = cv2.dilate(m, ell(2 * r + 1)) & cv2.bitwise_not(protected)
-        resp = E.gemini_fix([cur, cut_out(cur, m), cut_out(cur, ref_mask)], prompt, model=model)
+        guide = guide_image(cur, ref_mask, m)
+        resp = E.gemini_fix([guide, cur], prompt, model=model)
+        if resp is not None and guide_leaked(cur, resp, region):
+            leaks = job.setdefault("guide_leaks", [])
+            leaks.append(pid)
+            resp = E.gemini_fix([guide, cur], prompt, model=model)   # one retry
+            if resp is not None and guide_leaked(cur, resp, region):
+                resp = None
         if resp is None:
-            job.update(status="failed", error=f"Gemini returned no image at {pid}")
+            job.update(status="failed", error=f"no usable Gemini image at {pid} (none, or guide colours kept)")
             (d / "job.json").write_text(json.dumps(job, indent=2), encoding="utf-8")
             return False
         out = E.blend_region(cur, resp, region)
         out[protected > 0] = cur[protected > 0]          # never touch A or people already edited
         cv2.imwrite(str(d / f"{tag}step{k}_{pid}_input.png"), cur)
+        cv2.imwrite(str(d / f"{tag}step{k}_{pid}_guide.png"), guide)
         cv2.imwrite(str(d / f"{tag}step{k}_{pid}_response.png"), resp)
         cv2.imwrite(str(d / f"{tag}step{k}_{pid}_region.png"), region)
         cv2.imwrite(str(d / f"{tag}step{k}_{pid}_result.png"), out)
