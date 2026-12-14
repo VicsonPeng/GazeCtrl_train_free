@@ -48,7 +48,19 @@ def ensure_sam_checkpoint() -> Path:
 
 
 def load_sam_predictor():
-    """Load a SAM (ViT-H) predictor for interactive point-prompted masking."""
+    """
+    Load a SAM (ViT-H) predictor for interactive point-prompted masking.
+    Falls back to the ONNX export of the same checkpoint (sam_onnx.py) where
+    torch cannot be loaded.
+    """
+    try:
+        import torch  # noqa: F401
+    except OSError as e:
+        from sam_onnx import SamOnnxPredictor
+        print(f"[SAM] torch unavailable ({str(e)[:60]}...) -> ONNX runtime")
+        p = SamOnnxPredictor()
+        print(f"[SAM] Ready (ONNX, {p.providers[0]})")
+        return p
     from segment_anything import sam_model_registry, SamPredictor
     import torch  # lazy: Gemini/compositing steps work without torch
     ckpt = ensure_sam_checkpoint()
