@@ -391,6 +391,28 @@ caveat as the `gaze3d confirmed` views in the main set.
 """
 
 
+def replay_kept(d, job, keep):
+    """
+    Re-run the blending of the kept persons only, from the base view, with the
+    Gemini responses and regions saved at run time: the result is what the job
+    would have produced had only `keep` been edited (no Gemini call, no paste-back
+    seam). Dropped persons are never regenerated; only the feather of a kept
+    neighbour's blend can touch their edge, as it would in any edit.
+    """
+    cur = cv2.imread(job["base_file"])
+    protected = cv2.dilate(cv2.imread(job["base_mask"], 0), ell(7))
+    for k, pid in enumerate(job["edit"], 1):
+        if pid not in keep:
+            continue
+        resp = cv2.imread(str(d / f"step{k}_{pid}_response.png"))
+        region = cv2.imread(str(d / f"step{k}_{pid}_region.png"), 0)
+        out = E.blend_region(cur, resp, region)
+        out[protected > 0] = cur[protected > 0]
+        protected = cv2.bitwise_or(protected, cv2.dilate(region, ell(5)))
+        cur = out
+    return cur
+
+
 def cmd_export(store, args):
     """Release folder for the reviewed multi-person items (see EXPORT_README)."""
     v = json.loads(Path(args.verdicts).read_text(encoding="utf-8"))
@@ -412,15 +434,20 @@ def cmd_export(store, args):
             undecided += und
             continue
         missed = [pid for pid, i in ids.items() if i in drop]
-        if missed and args.partial == "drop-job":
+        if missed and (args.partial == "drop-job" or len(missed) == len(ids) and args.partial == "replay"):
             dropped_jobs.append(key)
             continue
+        replay = bool(missed) and args.partial == "replay"
+        okp = [pid for pid in j["edit"] if pid not in missed]
+        src_key = key
+        if replay:
+            key = f"{j['scene']}__{j['base_view']}__{'-'.join(okp)}"
         g = j["gaze"]
         target = [g["dx"], g["dy"], g["dz"]]
         info = {p["pid"]: p for p in persons_of(store, j["scene"])}
         edited = {}
-        for pid in j["edit"]:
-            m = g3d[key]["persons"][pid]
+        for pid in (okp if replay else j["edit"]):
+            m = g3d[src_key]["persons"][pid]
             meas = m["after"]["gaze"] if m.get("after") else None
             hit = pid not in missed
             if not hit and meas is None:
@@ -443,14 +470,17 @@ def cmd_export(store, args):
                 "off_deg": m.get("vs_label"), "moved_deg": m.get("moved")}
         if edited is None:
             continue
-        gt = cv2.imread(str(d / "final.png"))
+        gt = replay_kept(d, j, okp) if replay else cv2.imread(str(d / "final.png"))
         cv2.imwrite(str(out / "gt" / f"{key}.png"), gt)
         index[key] = {"scene": j["scene"], "category": j.get("category"), "base_view": j["base_view"],
                       "input": f"views/{j['scene']}/{j['base_view']}.png", "gt": f"gt/{key}.png",
                       "size": [gt.shape[1], gt.shape[0]],
                       "reference": {"face_px": j["reference_face_px"], "gaze": target},
                       "edited": edited,
-                      "others_unedited": [p for p in j["others"] if p not in j["edit"]]}
+                      "others_unedited": [p for p in j["others"] if p not in edited]}
+        if replay:
+            index[key]["note"] = (f"made from job {src_key}: {', '.join(missed)} missed the target and "
+                                  "were left unedited by re-blending only the kept persons' edits")
         n_people += len(edited)
     (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
     from collections import Counter
@@ -458,9 +488,11 @@ def cmd_export(store, args):
     stats = (f"| | |\n|---|---|\n| items | {len(index)} |\n| scenes | {len({x['scene'] for x in index.values()})} |\n"
              f"| edited persons | {n_people} |\n| items by edited count | "
              + ", ".join(f"{k} person{'s' if k > 1 else ''}: {c[k]}" for k in sorted(c)) + " |")
-    policy = ("An item in which any edited person missed the target was dropped whole: the person "
-              "cannot be left out of the instruction (they changed) and pasting the old pixels back "
-              "risks a visible seam." if args.partial == "drop-job" else
+    policy = ("An item in which any edited person missed the target was dropped whole." if args.partial == "drop-job" else
+              "Where only some edited persons hit the target, the item was rebuilt with only those "
+              "persons edited: their saved edits were re-blended onto the input view, so the others "
+              "stay as they were (no pixel paste-back, no seam); see the item's `note`. Items where "
+              "nobody hit the target were dropped." if args.partial == "replay" else
               "An edited person who missed the target was kept, labelled with their own gaze3d "
               "direction (`label_source` \"gaze3d own\"), so such an item has more than one target "
               "direction.")
@@ -533,8 +565,9 @@ def main():
     p.add_argument("--verdicts", required=True, help='JSON {"keep": ["<key>--<pid>"], "drop": [...]}')
     p.add_argument("--g3d", required=True, help="gaze3d result JSON (gaze3d_multi_filter.py score)")
     p.add_argument("--out", required=True)
-    p.add_argument("--partial", choices=["drop-job", "own-label"], default="drop-job",
-                   help="item with a missed person: drop it, or keep that person with their own gaze3d label")
+    p.add_argument("--partial", choices=["replay", "drop-job", "own-label"], default="replay",
+                   help="item with a missed person: rebuild it with only the kept persons edited, "
+                        "drop it, or keep that person with their own gaze3d label")
     p = sub.add_parser("g3d-pack")
     p.add_argument("--out", required=True)
     args = ap.parse_args()
