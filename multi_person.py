@@ -325,6 +325,151 @@ def cmd_verdict(store, args):
     print(f"[Multi verdict] set on {n} job(s); unknown keys: {sorted(want) or 'none'}")
 
 
+def cmd_masks(store, args):
+    """SAM mask of every edited person on the result image (head turned -> old mask is off)."""
+    todo = [(d, j) for d, j, _ in jobs(store, status={"done"}) if j.get("review") == "ok"]
+    n = 0
+    for i, (d, j) in enumerate(todo, 1):
+        final = None
+        info = {p["pid"]: p for p in persons_of(store, j["scene"])}
+        for pid in j["edit"]:
+            out = d / f"mask_{pid}.png"
+            if out.exists() and not args.redo:
+                continue
+            if final is None:
+                final = cv2.imread(str(d / "final.png"))
+            ref = cv2.imread(str(store.prep / j["scene"] / info[pid]["mask"]), cv2.IMREAD_GRAYSCALE)
+            m = E.sam_view_mask(final, info[pid], j["labels"][pid]["face_px"], ref)
+            cv2.imwrite(str(out), m)
+            n += 1
+        print(f"  [{i}/{len(todo)}] {j['scene']}/{d.name}", flush=True)
+    print(f"[Multi masks] {n} mask(s) written.")
+
+
+EXPORT_README = """# multi_person/ — multi-person gaze edits (gaze3d-filtered, reviewed)
+
+Ground truth for editing **several people at once**. Every item starts from an existing
+single-person view of the main set, `views/<scene>/<base_view>.png`: the scene's target
+person (the *reference*) already looks in the labelled direction `g`. Other people were
+then edited with Gemini to look in the same 3D direction. Instruction to test:
+"make persons <edited> look in direction `target`", input = the base view, output = `gt`.
+
+__STATS__
+
+Filtering: each edited person was measured with [gaze3d](https://github.com/idiap/gaze3d)
+and accepted or rejected by a human looking at before/after crops with the measured and
+target directions drawn. __POLICY__
+
+## Files
+
+```
+index.json                       one entry per item (key = <scene>__<base_view>__<edited pids>)
+gt/<key>.png                     ground-truth image (all edited persons turned)
+masks/<key>/<pid>.png            person mask in the gt image (SAM, re-segmented after the edit)
+input_masks/<scene>/<pid>.png    the same person's mask in the input (unedited) photo
+```
+
+`index.json` entry:
+
+```
+scene, category, base_view, input  (= views/<scene>/<base_view>.png on main)
+gt, size [W,H]
+reference  {face_px, gaze}        the scene's target person, unchanged by this edit;
+                                  gaze = the base view's label in manifest.json
+edited     {pid: {target, measured, label, label_source, face_px, mask, input_mask,
+                  off_deg, moved_deg}}
+           target   = the direction the person was asked to look (= reference gaze)
+           measured = gaze3d on the gt image
+           label    = what to score against: target, unless the person missed it and was
+                      kept with their own direction (label_source "gaze3d own")
+others_unedited [pids]           people in the photo who were not touched
+```
+
+Convention as in the rest of the dataset: dx > 0 right, dy > 0 up, dz > 0 toward the camera.
+gaze3d is also used to score methods on this set, so `measured` labels carry the same
+caveat as the `gaze3d confirmed` views in the main set.
+"""
+
+
+def cmd_export(store, args):
+    """Release folder for the reviewed multi-person items (see EXPORT_README)."""
+    v = json.loads(Path(args.verdicts).read_text(encoding="utf-8"))
+    keep, drop = set(v.get("keep", [])), set(v.get("drop", []))
+    g3d = json.loads(Path(args.g3d).read_text(encoding="utf-8"))["jobs"]
+    out = Path(args.out)
+    if out.exists():
+        import shutil
+        shutil.rmtree(out)
+    (out / "gt").mkdir(parents=True)
+    index, n_people, dropped_jobs, undecided = {}, 0, [], []
+    for d, j, _ in jobs(store, status={"done"}):
+        if j.get("review") != "ok":
+            continue
+        key = f"{j['scene']}__{d.name}"
+        ids = {pid: f"{key}--{pid}" for pid in j["edit"]}
+        und = [i for i in ids.values() if i not in keep and i not in drop]
+        if und:
+            undecided += und
+            continue
+        missed = [pid for pid, i in ids.items() if i in drop]
+        if missed and args.partial == "drop-job":
+            dropped_jobs.append(key)
+            continue
+        g = j["gaze"]
+        target = [g["dx"], g["dy"], g["dz"]]
+        info = {p["pid"]: p for p in persons_of(store, j["scene"])}
+        edited = {}
+        for pid in j["edit"]:
+            m = g3d[key]["persons"][pid]
+            meas = m["after"]["gaze"] if m.get("after") else None
+            hit = pid not in missed
+            if not hit and meas is None:
+                dropped_jobs.append(key)   # missed and unmeasured: no usable label
+                edited = None
+                break
+            (out / "masks" / key).mkdir(parents=True, exist_ok=True)
+            (out / "input_masks" / j["scene"]).mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out / "masks" / key / f"{pid}.png"), cv2.imread(str(d / f"mask_{pid}.png")))
+            im = out / "input_masks" / j["scene"] / f"{pid}.png"
+            if not im.exists():
+                cv2.imwrite(str(im), cv2.imread(str(store.prep / j["scene"] / info[pid]["mask"])))
+            edited[pid] = {
+                "target": target, "measured": meas,
+                "label": target if hit else meas,
+                "label_source": ("target, gaze3d + review" if hit else "gaze3d own")
+                                if meas is not None else "target, review only (no gaze3d head box)",
+                "face_px": j["labels"][pid]["face_px"],
+                "mask": f"masks/{key}/{pid}.png", "input_mask": f"input_masks/{j['scene']}/{pid}.png",
+                "off_deg": m.get("vs_label"), "moved_deg": m.get("moved")}
+        if edited is None:
+            continue
+        gt = cv2.imread(str(d / "final.png"))
+        cv2.imwrite(str(out / "gt" / f"{key}.png"), gt)
+        index[key] = {"scene": j["scene"], "category": j.get("category"), "base_view": j["base_view"],
+                      "input": f"views/{j['scene']}/{j['base_view']}.png", "gt": f"gt/{key}.png",
+                      "size": [gt.shape[1], gt.shape[0]],
+                      "reference": {"face_px": j["reference_face_px"], "gaze": target},
+                      "edited": edited,
+                      "others_unedited": [p for p in j["others"] if p not in j["edit"]]}
+        n_people += len(edited)
+    (out / "index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
+    from collections import Counter
+    c = Counter(len(x["edited"]) for x in index.values())
+    stats = (f"| | |\n|---|---|\n| items | {len(index)} |\n| scenes | {len({x['scene'] for x in index.values()})} |\n"
+             f"| edited persons | {n_people} |\n| items by edited count | "
+             + ", ".join(f"{k} person{'s' if k > 1 else ''}: {c[k]}" for k in sorted(c)) + " |")
+    policy = ("An item in which any edited person missed the target was dropped whole: the person "
+              "cannot be left out of the instruction (they changed) and pasting the old pixels back "
+              "risks a visible seam." if args.partial == "drop-job" else
+              "An edited person who missed the target was kept, labelled with their own gaze3d "
+              "direction (`label_source` \"gaze3d own\"), so such an item has more than one target "
+              "direction.")
+    (out / "README.md").write_text(EXPORT_README.replace("__STATS__", stats).replace("__POLICY__", policy),
+                                   encoding="utf-8")
+    print(f"[Multi export] {len(index)} item(s), {n_people} edited person(s) -> {out}; "
+          f"dropped jobs {len(dropped_jobs)}, undecided persons {len(undecided)}")
+
+
 def cmd_g3d_pack(store, args):
     """Copy reviewed-OK results (+ their single-person view) for gaze3d on the GPU server."""
     out = Path(args.out)
@@ -382,12 +527,20 @@ def main():
     p.add_argument("--model", help="Gemini image model id (default: model_utils.GEMINI_MODEL)")
     p = sub.add_parser("verdict")
     p.add_argument("--file", required=True, help='JSON {"ok": [keys], "bad": [keys]}')
+    p = sub.add_parser("masks")
+    p.add_argument("--redo", action="store_true")
+    p = sub.add_parser("export")
+    p.add_argument("--verdicts", required=True, help='JSON {"keep": ["<key>--<pid>"], "drop": [...]}')
+    p.add_argument("--g3d", required=True, help="gaze3d result JSON (gaze3d_multi_filter.py score)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--partial", choices=["drop-job", "own-label"], default="drop-job",
+                   help="item with a missed person: drop it, or keep that person with their own gaze3d label")
     p = sub.add_parser("g3d-pack")
     p.add_argument("--out", required=True)
     args = ap.parse_args()
     store = E.Store(Path(args.data))
     {"prep-people": cmd_prep_people, "plan": cmd_plan, "run": cmd_run,
-     "verdict": cmd_verdict, "g3d-pack": cmd_g3d_pack}[args.cmd](store, args)
+     "verdict": cmd_verdict, "masks": cmd_masks, "export": cmd_export, "g3d-pack": cmd_g3d_pack}[args.cmd](store, args)
 
 
 if __name__ == "__main__":
